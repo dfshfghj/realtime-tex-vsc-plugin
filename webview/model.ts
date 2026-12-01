@@ -38,6 +38,7 @@ export class PreviewModel {
   readonly placements = new Map<number, Fragment[]>();
   readonly overlays = new Map<number, Overlay>();
   private hiddenCache = new Map<number, Set<number>>();
+  private caretOverlay?: Overlay;
 
   get hasLayout(): boolean {
     return this.pagesTotal > 0;
@@ -45,7 +46,7 @@ export class PreviewModel {
 
   /** Install a background layout. Returns the pages whose drawing changed. */
   applyLayout(input: LayoutInput): Set<number> {
-    const dirty = new Set<number>();
+    const dirty = this.applyCaret();
     for (const ov of this.overlays.values()) for (const f of ov.fragments) dirty.add(f.page);
     for (const p of input.pages) {
       this.pages.set(p.page, p);
@@ -71,7 +72,7 @@ export class PreviewModel {
 
   /** Install a fast-path result. Returns the pages to redraw. */
   applyParagraph(parId: number, dl: DisplayList, fragments: Fragment[], revision: number): Set<number> {
-    const dirty = new Set<number>();
+    const dirty = this.caretOverlay?.parId === parId ? this.applyCaret() : new Set<number>();
     const old = this.overlays.get(parId);
     if (old) for (const f of old.fragments) dirty.add(f.page);
     this.overlays.set(parId, { parId, dl, fragments, revision });
@@ -85,7 +86,7 @@ export class PreviewModel {
 
   /** Drop overlays (all when `ids` is undefined). Returns the pages to redraw. */
   dropOverlays(ids?: number[]): Set<number> {
-    const dirty = new Set<number>();
+    const dirty = this.caretOverlay && (!ids || ids.includes(this.caretOverlay.parId)) ? this.applyCaret() : new Set<number>();
     const victims = ids ?? [...this.overlays.keys()];
     for (const id of victims) {
       const ov = this.overlays.get(id);
@@ -104,6 +105,7 @@ export class PreviewModel {
     this.pages.clear();
     this.placements.clear();
     this.overlays.clear();
+    this.caretOverlay = undefined;
     this.hiddenCache.clear();
     this.pagesTotal = 0;
   }
@@ -114,6 +116,7 @@ export class PreviewModel {
     if (set) return set;
     set = new Set<number>();
     for (const id of this.overlays.keys()) for (const i of this.ownLines(page, id)) set.add(i);
+    if (this.caretOverlay) for (const i of this.ownLines(page, this.caretOverlay.parId)) set.add(i);
     this.hiddenCache.set(page, set);
     return set;
   }
@@ -148,7 +151,8 @@ export class PreviewModel {
   /** Overlay rows to draw on `page`, with the translation of each row into page coordinates. */
   overlaysOn(page: number): PageOverlay[] {
     const out: PageOverlay[] = [];
-    for (const ov of this.overlays.values()) {
+    const overlays = this.caretOverlay ? new Map(this.overlays).set(this.caretOverlay.parId, this.caretOverlay) : this.overlays;
+    for (const ov of overlays.values()) {
       const rows: OverlayRow[] = [];
       for (const f of ov.fragments) {
         if (f.page !== page) continue;
@@ -161,6 +165,19 @@ export class PreviewModel {
       if (rows.length) out.push({ overlay: ov, rows });
     }
     return out;
+  }
+
+  /** Replace the temporary drawing used for the current math caret. */
+  applyCaret(overlay?: Overlay): Set<number> {
+    const dirty = new Set<number>();
+    for (const ov of [this.caretOverlay, overlay]) {
+      if (!ov) continue;
+      for (const f of ov.fragments) dirty.add(f.page);
+      for (const f of this.placements.get(ov.parId) ?? []) dirty.add(f.page);
+    }
+    this.caretOverlay = overlay;
+    for (const page of dirty) this.hiddenCache.delete(page);
+    return dirty;
   }
 
   /** Where each unit currently is: overlay fragments win over layout placements. */

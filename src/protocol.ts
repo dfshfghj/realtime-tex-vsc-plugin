@@ -182,6 +182,20 @@ export interface LayoutUpdateEvent {
   wall_ms: number;
 }
 
+export interface CaretUpdateEvent {
+  event: 'CaretUpdate';
+  id: number;
+  par_id: number;
+  versions: Versions;
+  page: number;
+  x: number;
+  y: number;
+  height: number;
+  depth: number;
+  fragments: Fragment[];
+  dl: DisplayList;
+}
+
 export interface DiagnosticsEvent {
   event: 'Diagnostics';
   source: string;
@@ -212,6 +226,7 @@ export interface PdfExportedEvent {
 }
 
 export type RtexEvent =
+  | CaretUpdateEvent
   | ParagraphUpdateEvent
   | LayoutUpdateEvent
   | DiagnosticsEvent
@@ -242,6 +257,7 @@ export interface Span {
 }
 
 export type Reply =
+  | { reply: 'caret'; status: 'text' | 'hold' | 'queued' }
   | { reply: 'edit'; result: EditResult }
   | { reply: 'set_document'; result: EditResult }
   | { reply: 'spans'; spans: Span[] }
@@ -251,6 +267,7 @@ export type Reply =
   | { reply: 'error'; message: string };
 
 export type Command =
+  | { cmd: 'caret'; path: string; byte: number; id: number }
   | { cmd: 'edit'; path: string; start: number; end: number; text: string }
   | { cmd: 'set_document'; path: string; text: string }
   | { cmd: 'spans'; path: string }

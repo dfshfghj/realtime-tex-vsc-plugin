@@ -13,6 +13,7 @@ import type { ImageDirs } from './resources';
 import type { GlyphTextOf } from '../webview/textLayer';
 import type { Action, PdfWord, ScreenKind } from './messages';
 import type {
+  CaretUpdateEvent,
   Diagnostic as RtexDiagnostic,
   EditResult,
   Fragment,
@@ -41,8 +42,9 @@ export interface Screen {
 export type SessionOutput =
   | { kind: 'layout'; ev: LayoutUpdateEvent; keepFromRevision: number | null; pdfPath: string }
   | { kind: 'paragraph'; ev: ParagraphUpdateEvent }
+  | { kind: 'caret'; ev: CaretUpdateEvent; force: boolean }
   | { kind: 'dropOverlays'; parIds?: number[] }
-  | { kind: 'reveal'; target: PreviewTarget; force: boolean }
+  | { kind: 'reveal'; id: number; target?: PreviewTarget; force: boolean }
   | { kind: 'reset' }
   | { kind: 'banner'; text: string | null; level?: 'info' | 'warn' | 'error'; actions?: Action[] };
 
@@ -71,6 +73,9 @@ export class Session implements vscode.Disposable {
   layoutPdfPath = '';
 
   private proc: RtexProcess | undefined;
+  private caretId = 0;
+  private caretSelection?: { doc: vscode.TextDocument; pos: vscode.Position; version: number; force: boolean; math?: boolean };
+  private caretUnsupportedBy?: RtexProcess;
   private server: ServerLocation | undefined;
   private shadows = new Map<string, ShadowText>();
   /** Text of each closed .tex file as last sent from disk (watcher events). */
@@ -488,7 +493,8 @@ export class Session implements vscode.Disposable {
         this.log.appendLine(`[engine] ${ev.state} (generation ${ev.engine_generation})${ev.reason ? `: ${ev.reason}` : ''}`);
         const bundle = /\(debug bundle: (.+)\)\s*$/.exec(ev.reason ?? '')?.[1];
         if (bundle) this.announceDebugBundle(bundle, ev.reason ?? '');
-        if (ev.engine_generation !== this.generation && this.generation >= 0) {
+        const generationChanged = this.generation >= 0 && ev.engine_generation !== this.generation;
+        if (generationChanged) {
           this.gutter.state.restarted();
           this.gutter.refresh();
           this.model.dropOverlays();
@@ -511,7 +517,7 @@ export class Session implements vscode.Disposable {
             text: `Live typing is paused: the engine could not load the preamble${ev.reason ? ` (${firstLine(ev.reason)})` : ''}. The preview still updates after each full compile.`,
             actions: [ACTIONS.showLog],
           });
-        } else if (ev.state === 'Starting' && this.model.hasLayout) {
+        } else if (ev.state === 'Starting' && generationChanged && this.model.hasLayout) {
           this.statusValue.lastBackgroundReason = 'the preamble changed';
           this.setPending(true);
         }
@@ -520,6 +526,14 @@ export class Session implements vscode.Disposable {
       case 'LayoutUpdate':
         this.onLayout(ev);
         break;
+      case 'CaretUpdate': {
+        if (ev.versions.layout_version === this.layoutVersion && this.isCurrentCaret(ev.id)) {
+          const selection = this.caretSelection!;
+          this.outputEmitter.fire({ kind: 'caret', ev, force: selection.force });
+          selection.force = false;
+        }
+        break;
+      }
       case 'ParagraphUpdate': {
         if (ev.status === 'removed') {
           // the span is gone (merged into its neighbour): hide its rows until the next layout
@@ -603,6 +617,10 @@ export class Session implements vscode.Disposable {
     this.outputEmitter.fire({ kind: 'banner', text: null });
     this.emitStatus();
     this.outputEmitter.fire({ kind: 'layout', ev, keepFromRevision, pdfPath: this.layoutPdfPath });
+    const caret = this.caretSelection;
+    if (caret && caret.math !== false && this.isCurrentCaret(this.caretId)) {
+      void this.revealInPreview(caret.doc, caret.pos, caret.force);
+    }
   }
 
   /**
@@ -759,10 +777,34 @@ export class Session implements vscode.Disposable {
 
   /** Scroll the preview to the text at `pos` in `doc`, and put a caret there when it maps exactly. */
   async revealInPreview(doc: vscode.TextDocument, pos: vscode.Position, force: boolean): Promise<boolean> {
-    const target = await this.previewTargetAt(doc, doc.offsetAt(pos));
-    if (!target) return false;
-    this.outputEmitter.fire({ kind: 'reveal', target, force });
-    return true;
+    const id = ++this.caretId;
+    const selection: NonNullable<Session['caretSelection']> = { doc, pos, version: doc.version, force };
+    this.caretSelection = selection;
+    const proc = this.proc;
+    const rel = this.relPath(doc);
+    if (!proc || !rel) return false;
+    const off = doc.offsetAt(pos);
+    if (proc !== this.caretUnsupportedBy) {
+      const byte = (this.shadows.get(rel) ?? new ShadowText(doc.getText())).byteOffset(off);
+      const reply = await proc.request({ cmd: 'caret', path: rel, byte, id }).catch(() => undefined);
+      if (!reply || proc !== this.proc || !this.isCurrentCaret(id)) return false;
+      if (reply.reply === 'caret') {
+        selection.math = reply.status !== 'text';
+        if (selection.math) return true;
+      } else if (reply.reply === 'error' && reply.message === 'unknown cmd caret') {
+        this.caretUnsupportedBy = proc;
+      } else return false;
+    }
+    selection.math = false;
+    const target = await this.previewTargetAt(doc, off);
+    if (!this.isCurrentCaret(id)) return false;
+    this.outputEmitter.fire({ kind: 'reveal', id, target, force });
+    return !!target;
+  }
+
+  isCurrentCaret(id: number): boolean {
+    const selection = this.caretSelection;
+    return id === this.caretId && !!selection && !selection.doc.isClosed && selection.doc.version === selection.version;
   }
 
   /** Where the preview shows UTF-16 offset `off` of `doc`: the character there (with `size`)

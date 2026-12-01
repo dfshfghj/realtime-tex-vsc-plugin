@@ -57,6 +57,20 @@ test('a converged layout drops overlays; a stale one keeps newer ones, re-anchor
   assert.equal(m.pages.size, 1);
 });
 
+test('a caret drawing replaces one visible unit and restores its live rows on exit', () => {
+  const m = setup();
+  const fragments = [frag(1, [10], [112])];
+  const live = dl([line(0, 7)], 'paragraph');
+  const withCaret = dl([line(0, 11)], 'paragraph');
+  m.applyParagraph(5, live, fragments, 3);
+  assert.deepEqual([...m.applyCaret({ parId: 5, dl: withCaret, fragments, revision: 3 })].sort(), [1, 2]);
+  assert.equal(m.overlaysOn(1)[0].overlay.dl, withCaret);
+  assert.equal(m.overlays.get(5)!.dl, live);
+  m.applyCaret();
+  assert.equal(m.overlaysOn(1)[0].overlay.dl, live);
+  assert.deepEqual([...m.hiddenLines(2)], [0]);
+});
+
 test('reanchor extends rows past the placement on its last page', () => {
   const rows = [line(0, 10), line(0, 22), line(0, 34)];
   const f = reanchor([frag(3, [50, 50], [200, 212])], rows);

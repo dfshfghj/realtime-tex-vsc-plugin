@@ -1,6 +1,6 @@
 // Messages between the extension host and the preview webview.
 import type { FontResource, ImageResource } from './fontKey';
-import type { DisplayList, Fragment, PageUpdate, PdfLink, Placement } from './protocol';
+import type { CaretUpdateEvent, DisplayList, Fragment, PageUpdate, PdfLink, Placement } from './protocol';
 
 export type ScreenKind = 'starting' | 'compiling' | 'error' | 'noMain' | 'notInstalled' | 'stopped' | 'unsupported';
 
@@ -31,6 +31,7 @@ export type HostToWebview =
     }
   | { type: 'links'; links: PdfLink[]; layoutVersion: number }
   | { type: 'paragraph'; parId: number; dl: DisplayList; fragments: Fragment[]; revision: number }
+  | { type: 'caret'; ev: CaretUpdateEvent; force: boolean }
   | { type: 'dropOverlays'; parIds?: number[] }
   | { type: 'resources'; fonts: [string, FontResource][]; images: [string, ImageResource][] }
   /** `size`: the target is the exact character, of that font size; the preview puts a caret there. */

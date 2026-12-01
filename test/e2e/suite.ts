@@ -1,5 +1,6 @@
 // Integration suite, run inside the VS Code extension host by runTest.ts.
 import { execFile } from 'child_process';
+import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -13,6 +14,7 @@ import { pdfContentBox } from '../../webview/links';
 import { pdfWords } from '../../webview/pdfText';
 import type { PreviewModel } from '../../webview/model';
 import type { PdfWord } from '../../src/messages';
+import type { CaretUpdateEvent, Line } from '../../src/protocol';
 import { clickEveryWord, stressDoc } from './stress';
 import { runTask, sq } from '../../src/setup';
 
@@ -73,10 +75,90 @@ export async function run(): Promise<void> {
   }
 }
 
+async function mathCaret(api: Api, folder: string): Promise<void> {
+  for (const name of ['main.tex', 'macros.tex']) {
+    const file = path.join(folder, 'math-caret', name);
+    const doc = await vscode.workspace.openTextDocument(file);
+    const editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+    await vscode.commands.executeCommand('realtimeTex.openPreview');
+    await waitFor(`math caret session for ${name}`, () => api.session()?.mainFile === file, 10000);
+    const session = api.session()!;
+    await waitFor(`math caret layout for ${name}`, () => session.model.hasLayout && session.status.convergence?.state === 'Converged');
+    const source = doc.getText();
+    const updates: CaretUpdateEvent[] = [];
+    let textTargets = 0;
+    const sub = session.onOutput((output) => {
+      if (output.kind === 'caret') updates.push(output.ev);
+      if (output.kind === 'reveal') textTargets++;
+    });
+    const select = (prefix: string) => {
+      const start = source.indexOf(prefix);
+      assert.ok(start >= 0, prefix);
+      const pos = doc.positionAt(start + prefix.length);
+      editor.selection = new vscode.Selection(pos, pos);
+    };
+    const move = async (prefix: string) => {
+      const count = updates.length;
+      select(prefix);
+      await waitFor(`compiled caret after ${prefix}`, () => updates.length > count, 10000);
+      const caret = updates.at(-1)!;
+      assert.ok(caret.height > 0 && caret.fragments.some((f) => f.page === caret.page));
+      return caret;
+    };
+    try {
+      if (name === 'main.tex') {
+        const numerator = await move('\\frac{N');
+        const denominator = await move('\\frac{N}{');
+        assert.equal(numerator.par_id, denominator.par_id);
+        assert.ok(numerator.y < denominator.y, 'fraction numerator is above denominator');
+        const cases = await move('\\alpha_i &');
+        assert.equal(cases.page, 2);
+        await move('then$\\frac{1}{');
+        const beforeText = textTargets;
+        select('then');
+        await waitFor('ordinary text navigation', () => textTargets > beforeText, 10000);
+      } else {
+        const bare = await move('\\frac ');
+        const digits = (rows: Line[]) =>
+          [49, 50].map((digit) => Number(rows.flatMap((line) => line.items).find((item) => item[0] === 'g' && item[2] === digit)?.[5]));
+        const [original1, original2] = digits(unitRowsAcross(session.model, bare.par_id).rows.map((row) => row.line));
+        const [probed1, probed2] = digits(bare.dl.lines);
+        assert.ok(original1 < original2 && probed1 > probed2, 'the probe takes the first bare argument of the fraction');
+        await move('\\bm ');
+        await move('\\bm{a');
+        await move('x_');
+        const count = updates.length;
+        const beforeText = textTargets;
+        select('\\left');
+        await sleep(800);
+        assert.equal(updates.length, count, 'an invalid delimiter insertion holds the previous caret');
+        assert.equal(textTargets, beforeText, 'the invalid insertion does not use text navigation');
+        await move('x &=');
+        const zero = await move('Zero width $a');
+        const glyphs = (rows: Line[]) => rows.flatMap((line) =>
+          line.items.filter((item) => item[0] === 'g').map((item) => [item[2], Number(item[4]) - line.x, Number(item[5]) - line.y, item[6]]));
+        const original = unitRowsAcross(session.model, zero.par_id).rows.map((row) => row.line);
+        assert.deepEqual(glyphs(zero.dl.lines), glyphs(original), 'the zero-width probe leaves the surrounding glyphs in place');
+      }
+      assert.equal(doc.getText(), source, 'caret compilation leaves the editor buffer intact');
+      assert.equal(session.model.overlays.size, 0, 'caret compilation leaves the source mapping model intact');
+    } finally {
+      sub.dispose();
+      api.panel()!.panel.dispose();
+      await waitFor('math caret engine to stop', () => !session.running, 10000);
+    }
+  }
+  console.log('[e2e] ✓ math-caret: zero-width probe, fractions, cases, \\bm, scripts, align, invalid insertion and text navigation');
+}
+
 async function steps(): Promise<void> {
   const ext = vscode.extensions.getExtension<Api>('henryxiaoyang.realtime-tex')!;
   const api = await ext.activate();
   const folder = vscode.workspace.workspaceFolders![0].uri.fsPath;
+  if (process.env.RTEX_E2E_ONLY === 'math-caret') {
+    await mathCaret(api, folder);
+    return;
+  }
   const steps: string[] = [];
   const step = (s: string) => {
     steps.push(s);
@@ -403,6 +485,8 @@ ${eq('&=')}^2 \\
     await waitFor('the engine to stop', () => !sm.running, 10000);
     step(`math symbols map both ways across ${new Set(unit.pages).size} page(s) (${checked} symbols)`);
   }
+
+  await mathCaret(api, folder);
 
   // 9. a document whose first compile fails explains why instead of waiting forever
   const broken = path.join(folder, 'broken.tex');

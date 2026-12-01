@@ -203,11 +203,23 @@ export class PreviewPanel implements vscode.Disposable {
         });
         break;
       }
+      case 'caret':
+        this.enqueueFor(s, async (epoch) => {
+          if (!s.isCurrentCaret(o.ev.id)) return;
+          await this.sendResources(s, [o.ev.dl], epoch);
+          if (s.isCurrentCaret(o.ev.id)) this.postFor(s, { type: 'caret', ev: o.ev, force: o.force }, epoch);
+        });
+        break;
       case 'dropOverlays':
         this.enqueueFor(s, (epoch) => this.postFor(s, { type: 'dropOverlays', parIds: o.parIds }, epoch));
         break;
       case 'reveal':
-        this.post({ type: 'reveal', page: o.target.page, x: o.target.x, y: o.target.y, force: o.force, size: o.target.size });
+        this.enqueueFor(s, (epoch) => {
+          if (s.isCurrentCaret(o.id)) this.postFor(s, {
+            type: 'reveal', page: o.target?.page ?? 0, x: o.target?.x ?? 0, y: o.target?.y ?? 0,
+            force: o.force, size: o.target?.size,
+          }, epoch);
+        });
         break;
       case 'banner':
         this.post({ type: 'banner', text: o.text, kind: o.level, actions: o.actions });

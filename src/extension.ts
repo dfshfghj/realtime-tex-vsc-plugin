@@ -401,13 +401,11 @@ async function selectMainFile(): Promise<void> {
   await openPreview(vscode.Uri.file(pick.file), true);
 }
 
-let syncTimer: ReturnType<typeof setTimeout> | undefined;
 function scheduleSync(editor: vscode.TextEditor): void {
   const p = current();
   if (!p?.session.running || !p.panel || !isTexDocument(editor.document)) return;
   if (!cfg().get<boolean>('syncCursor', true)) return;
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => void p.session.revealInPreview(editor.document, editor.selection.active, false), 150);
+  void p.session.revealInPreview(editor.document, editor.selection.active, false);
 }
 
 async function syncToPreview(force: boolean): Promise<void> {

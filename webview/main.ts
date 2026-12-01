@@ -696,19 +696,20 @@ setFollowUi(follow);
  * stays there; none when the host has no exact character for it. */
 const caret = document.createElement('div');
 caret.className = 'source-caret';
-let caretAt: [number, number, number, number] | undefined;
-function showCaret(page: number, x: number, y: number, size: number | undefined): void {
+let caretAt: [number, number, number, number, number?] | undefined;
+function showCaret(page: number, x: number, y: number, size: number | undefined, depth?: number): void {
   const el = pageEl(page);
   if (!el || size === undefined || !Number.isFinite(x) || !Number.isFinite(y)) {
     caret.remove();
     caretAt = undefined;
     return;
   }
-  caretAt = [page, x, y, size];
+  caretAt = [page, x, y, size, depth];
   const k = cssScale();
   caret.style.left = `${x * k - 1}px`;
-  caret.style.top = `${(y - 0.8 * size) * k}px`;
-  caret.style.height = `${1.05 * size * k}px`;
+  const height = depth === undefined ? 0.8 * size : size;
+  caret.style.top = `${(y - height) * k}px`;
+  caret.style.height = `${Math.max(1, (height + (depth ?? 0.25 * size)) * k)}px`;
   el.appendChild(caret);
   // restart the blink, so a moved caret shows at once
   caret.style.animation = 'none';
@@ -914,7 +915,15 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
     case 'dropOverlays':
       markDirty(model.dropOverlays(m.parIds));
       break;
+    case 'caret': {
+      const ev = m.ev;
+      markDirty(model.applyCaret({ parId: ev.par_id, dl: ev.dl, fragments: ev.fragments, revision: ev.versions.source_revision }));
+      showCaret(ev.page, ev.x, ev.y, ev.height, ev.depth);
+      reveal(ev.page, ev.x, ev.y, m.force);
+      break;
+    }
     case 'reveal':
+      markDirty(model.applyCaret());
       showCaret(m.page, m.x, m.y, m.size);
       reveal(m.page, m.x, m.y, m.force);
       break;
@@ -930,6 +939,7 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
       setHasDocument(false);
       linkOverlay.reset();
       model.clear();
+      showCaret(0, 0, 0, undefined);
       for (const el of pageEls()) observer.unobserve(el);
       pagesEl.innerHTML = '';
       visible.clear();
