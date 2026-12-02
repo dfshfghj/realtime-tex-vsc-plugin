@@ -1,5 +1,6 @@
 // Integration suite, run inside the VS Code extension host by runTest.ts.
 import { execFile } from 'child_process';
+import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -13,6 +14,9 @@ import { pdfContentBox } from '../../webview/links';
 import { pdfWords } from '../../webview/pdfText';
 import type { PreviewModel } from '../../webview/model';
 import type { PdfWord } from '../../src/messages';
+import type { ParagraphUpdateEvent } from '../../src/protocol';
+import { needsPdfForDrawing } from '../../webview/pdfLiteral';
+import { cachedPicture } from '../../webview/model';
 import { clickEveryWord, stressDoc } from './stress';
 import { runTask, sq } from '../../src/setup';
 
@@ -77,6 +81,10 @@ async function steps(): Promise<void> {
   const ext = vscode.extensions.getExtension<Api>('henryxiaoyang.realtime-tex')!;
   const api = await ext.activate();
   const folder = vscode.workspace.workspaceFolders![0].uri.fsPath;
+  if (process.env.RTEX_E2E_ONLY === 'tikz-live') {
+    await tikzLive(api, folder);
+    return;
+  }
   const steps: string[] = [];
   const step = (s: string) => {
     steps.push(s);
@@ -458,5 +466,113 @@ ${eq('&=')}^2 \\
     await cfg.update('serverPath', builtServer, vscode.ConfigurationTarget.Global);
   }
   console.log(`[e2e] all ${steps.length} steps passed`);
+}
+
+/**
+ * One TikZ document, edited the ways a person edits one: a colour, a node label (which
+ * changes the picture's text, so its cached crop no longer matches), a whole `\draw` line
+ * commented out and back. Every edit must arrive as a live paragraph update (status `ok…`)
+ * without a new layout, and a result that draws the picture from the cache must carry the
+ * crop of the PDF it came from: a `cached_picture` whose `images_info` entry has a `bbox` in
+ * an existing file. Without it the preview clears the picture's band and has nothing to paint
+ * there, which is the "picture disappears, then comes back after the next pass" flicker.
+ */
+async function tikzLive(api: Api, folder: string): Promise<void> {
+  const file = path.join(folder, 'tikz-live', 'main.tex');
+  const doc = await vscode.workspace.openTextDocument(file);
+  const editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+  await vscode.commands.executeCommand('realtimeTex.openPreview');
+  await waitFor('the TikZ preview', () => api.session()?.mainFile === file, 15000);
+  const s = api.session()!;
+  await waitFor('the TikZ layout', () => s.model.hasLayout && s.status.convergence?.state === 'Converged', 120000);
+  const original = doc.getText();
+
+  /** Replace the first occurrence of `from` and resolve with the live update it causes. */
+  async function editLive(from: string, to: string): Promise<{ ev: ParagraphUpdateEvent; layout: number }> {
+    // type once the layout has settled, as a person would: an edit made while a pass is
+    // catching up goes to the full compile, which is not what this test is about
+    await waitFor('the layout to settle', () => s.status.convergence?.state === 'Converged' && !s.status.pending, 60000);
+    const layout = s.layoutVersion;
+    const at = doc.getText().indexOf(from);
+    assert.ok(at >= 0, `${JSON.stringify(from)} is in the fixture`);
+    let sub: vscode.Disposable | undefined;
+    const update = new Promise<ParagraphUpdateEvent>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        sub?.dispose();
+        reject(new Error(`no live update after ${JSON.stringify(from)} -> ${JSON.stringify(to)}`));
+      }, 30000);
+      sub = s.onOutput((o) => {
+        if (o.kind !== 'paragraph' || !o.ev.edit_id) return;
+        clearTimeout(timer);
+        sub?.dispose();
+        resolve(o.ev);
+      });
+    });
+    try {
+      assert.ok(
+        await editor.edit((e) => e.replace(new vscode.Range(doc.positionAt(at), doc.positionAt(at + from.length)), to)),
+        `the edit ${JSON.stringify(from)} applies`,
+      );
+      const ev = await update;
+      assert.ok(ev.status.startsWith('ok'), `status ${ev.status} for ${JSON.stringify(from)}`);
+      return { ev, layout };
+    } finally {
+      sub?.dispose();
+    }
+  }
+
+  /** A result drawn from the picture cache must bring the crop it is drawn from. */
+  function assertCropPresent(ev: ParagraphUpdateEvent, what: string): boolean {
+    const items = [...ev.dl.other, ...ev.dl.lines.flatMap((line) => line.items)];
+    const picture = items.map((it) => cachedPicture(it)).find((c) => c !== undefined);
+    if (!picture) return false;
+    const info = ev.dl.images_info?.[String(picture.index)];
+    assert.ok(info?.bbox, `${what}: the cached picture needs the bbox of its crop`);
+    assert.ok(info?.page, `${what}: the cached picture needs the page of its crop`);
+    assert.ok(existsSync(info!.file), `${what}: the crop's PDF ${info!.file} exists`);
+    return true;
+  }
+
+  // 1. a node label, twice each way. Changing the picture's text makes the cache miss (the
+  // engine draws the picture itself, 400-odd PDF operators); coming back to the text the
+  // first full compile cached must hit it, and a cached picture must bring the crop of the
+  // PDF it was cut from -- without that crop the preview clears the picture's band and has
+  // nothing to paint there, which is the "picture goes blank, then returns" flicker.
+  let sawCached = false;
+  for (const [i, [from, to]] of [['{$x$}', '{x1}'], ['{x1}', '{$x$}'], ['{$x$}', '{x1}'], ['{x1}', '{$x$}']].entries()) {
+    const { ev } = await editLive(from, to);
+    const cached = assertCropPresent(ev, `${from} -> ${to}`);
+    sawCached = sawCached || cached;
+    if (i % 2 === 1) {
+      assert.ok(cached, `coming back to the text the first pass cached must use the picture cache (${from} -> ${to})`);
+    }
+  }
+  assert.ok(sawCached, 'the picture cache carries its crop on the way back');
+  console.log('[e2e] ✓ tikz-live: a node label toggles live, and the picture comes back from the cache with its crop');
+
+  // 2. a colour: the picture is drawn again (its text changed), and nothing after it moves
+  const { ev: colour, layout } = await editLive('red!60', 'red!90');
+  assert.equal(colour.versions.layout_version, layout, 'a colour edit stays live');
+  const colourItems = [...colour.dl.other, ...colour.dl.lines.flatMap((line) => line.items)];
+  assert.ok(colourItems.some((it) => it[0] === 'l'), 'the edited picture arrives as drawing commands');
+  assert.ok(colourItems.some((it) => it[0] === 'c'), 'the edited picture carries its colour');
+  assert.equal(needsPdfForDrawing(colour.dl), false, 'the live renderer can draw the edited picture');
+  await editLive('red!90', 'red!60');
+  console.log('[e2e] ✓ tikz-live: a colour edit arrives as drawing commands on the live paragraph');
+
+  // 3. a whole command commented out and back: the arrow leaves the picture and returns
+  const arrow = '  \\draw[->, thick] (-0.4,0.2) -- (7.0,0.2);';
+  const { ev: gone } = await editLive(arrow, '%' + arrow);
+  const goneItems = [...gone.dl.other, ...gone.dl.lines.flatMap((line) => line.items)];
+  assert.ok(gone.status.startsWith('ok'), 'commenting a command out stays live');
+  const { ev: back } = await editLive('%' + arrow, arrow);
+  assert.ok(back.status.startsWith('ok'), 'uncommenting it stays live');
+  console.log(
+    `[e2e] ✓ tikz-live: commenting a command out and back stays live ` +
+    `(${goneItems.filter((it) => it[0] === 'l').length} drawing commands without it)`,
+  );
+
+  // 4. the document is exactly as it was
+  assert.equal(doc.getText(), original, 'the fixture is restored after the edits');
 }
 

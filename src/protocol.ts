@@ -26,7 +26,7 @@ export interface FontDesc {
   subfont?: number | null;
 }
 
-/** Items: ["g",font,char,index,x,y,w,ef] ["r",x,y_top,w,h] ["c",stack,cmd,data] ["l",mode,data]
+/** Items: ["g",font,char,index,x,y,w,ef] ["r",x,y_top,w,h] ["c",stack,cmd,data] ["l",mode,data,x?,y?]
  * ["u",kind,detail] ["m","on"|"off",x] ["i",index,x,y_top,w,h] ["M","save"|"set"|"restore",x,y,data] */
 export type Item = [string, ...unknown[]];
 
@@ -47,9 +47,9 @@ export interface ImageInfo {
   file: string;
   page?: number;
   pages?: number;
-  /** A TikZ picture the background pass reused from an earlier pass's PDF (the page is
-   * degraded and drawn from the PDF); `bbox` is its region there. */
+  /** Legacy metadata for a cached picture drawn by the page PDF. */
   cached_picture?: boolean;
+  /** Region in the source PDF's user space [left, bottom, right, top], in sp. */
   bbox?: [number, number, number, number];
 }
 

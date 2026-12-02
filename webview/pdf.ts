@@ -2,18 +2,20 @@
 // PDF images included with \includegraphics.
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { PdfWord } from '../src/messages';
+import { SP_PER_BP, type ImageInfo } from '../src/protocol';
 import { pdfContentBox } from './links';
 import { pdfWords } from './pdfText';
 
-let workerReady: Promise<void> | undefined;
+let workerReady: Promise<pdfjs.PDFWorker> | undefined;
 
 /** pdf.js runs its parser in a worker; webviews cannot start workers from resource URLs, so
  * the worker module is fetched and started from a blob URL. */
-export function initPdfWorker(workerUrl: string): Promise<void> {
+export function initPdfWorker(workerUrl: string): Promise<pdfjs.PDFWorker> {
   workerReady ??= (async () => {
     const code = await (await fetch(workerUrl)).text();
     const blob = new Blob([code], { type: 'text/javascript' });
-    pdfjs.GlobalWorkerOptions.workerPort = new Worker(URL.createObjectURL(blob), { type: 'module' });
+    const port = new Worker(URL.createObjectURL(blob), { type: 'module' });
+    return pdfjs.PDFWorker.fromPort({ port });
   })();
   return workerReady;
 }
@@ -21,9 +23,10 @@ export function initPdfWorker(workerUrl: string): Promise<void> {
 export type PdfDoc = pdfjs.PDFDocumentProxy;
 
 export async function openPdf(data: Uint8Array): Promise<PdfDoc> {
-  await workerReady;
+  const worker = await workerReady;
   // pdf.js transfers the buffer to the worker: hand it a copy
-  return pdfjs.getDocument({ data: data.slice(), isEvalSupported: false, disableFontFace: false }).promise;
+  // Pass the worker explicitly so each document owns only its transport.
+  return pdfjs.getDocument({ data: data.slice(), worker, isEvalSupported: false, disableFontFace: false }).promise;
 }
 
 /** Render page `n` (1-based) into `ctx`, scaled to `width`×`height` device pixels. The rotated
@@ -49,17 +52,31 @@ export async function pdfPageWords(doc: PdfDoc, n: number, widthSp: number, heig
 }
 
 /** Rasterize a PDF image (page `n`) for drawing with drawImage. */
-export async function rasterizePdfImage(data: Uint8Array, n: number): Promise<CanvasImageSource> {
+export async function rasterizePdfImage(data: Uint8Array, n: number, bbox?: ImageInfo['bbox']): Promise<CanvasImageSource> {
   const doc = await openPdf(data);
-  const page = await doc.getPage(Math.max(1, Math.min(n, doc.numPages)));
-  const vp1 = page.getViewport({ scale: 1 });
-  // enough pixels for a sharp figure at 200 % zoom on a 2× screen
-  const scale = Math.min(6, 2400 / Math.max(vp1.width, vp1.height));
-  const viewport = page.getViewport({ scale });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.ceil(viewport.width);
-  canvas.height = Math.ceil(viewport.height);
-  await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise;
-  void doc.destroy();
-  return canvas;
+  try {
+    const page = await doc.getPage(Math.max(1, Math.min(n, doc.numPages)));
+    const vp1 = page.getViewport({ scale: 1 });
+    const rect = bbox ? vp1.convertToViewportRectangle(bbox.map((value) => value / SP_PER_BP))
+      : [0, 0, vp1.width, vp1.height];
+    const left = Math.min(rect[0], rect[2]);
+    const top = Math.min(rect[1], rect[3]);
+    const width = Math.abs(rect[0] - rect[2]);
+    const height = Math.abs(rect[1] - rect[3]);
+    if (!Number.isFinite(width + height) || width <= 0 || height <= 0) throw new Error('invalid PDF image bounds');
+    // enough pixels for a sharp figure at 200 % zoom on a 2× screen
+    const scale = Math.min(6, 2400 / Math.max(width, height));
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(width * scale);
+    canvas.height = Math.ceil(height * scale);
+    await page.render({
+      canvasContext: canvas.getContext('2d')!, viewport,
+      transform: [1, 0, 0, 1, -left * scale, -top * scale],
+      background: bbox ? 'rgba(0,0,0,0)' : undefined,
+    }).promise;
+    return canvas;
+  } finally {
+    void doc.destroy();
+  }
 }

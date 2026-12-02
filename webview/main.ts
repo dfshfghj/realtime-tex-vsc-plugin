@@ -2,6 +2,7 @@
 import { readingOrder, words, type Word } from './textLayer';
 import type { Action, HostToWebview, PillKind, ScreenKind, WebviewToHost } from '../src/messages';
 import { SP_PER_BP } from '../src/protocol';
+import { imageResourceKey } from '../src/fontKey';
 import {
   LinkOverlay,
   targetPoint,
@@ -10,10 +11,11 @@ import {
   type LinkPageState,
   type PdfPageTargetGeometry,
 } from './links';
-import { cachedPictureMoves, PreviewModel, Rect } from './model';
+import { cachedPictureMoves, legacyCachedPicture, PreviewModel, reanchor, Rect } from './model';
 import { anchorPosition, BackMouseHandler, captureAnchor, clampScroll, NavigationHistory, scrollChanged } from './navigation';
 import { initPdfWorker, openPdf, PdfDoc, pdfPageWords, rasterizePdfImage, renderPdfPage } from './pdf';
 import { FontStore, ImageStore, inexactReason, Mat, Painter } from './render';
+import { needsPdfForDrawing } from './pdfLiteral';
 
 interface VsCodeApi {
   postMessage(m: WebviewToHost): void;
@@ -325,6 +327,7 @@ function releasePage(n: number): void {
 function markDirty(pages: Iterable<number>): void {
   for (const n of pages) {
     dirty.add(n);
+    renderToken.set(n, (renderToken.get(n) ?? 0) + 1);
     // Occlusion and the actual draw mode may have changed; percentages do not depend on zoom,
     // so a zoom only resizes the page element and never rebuilds link nodes.
     linkOverlay.invalidate(n);
@@ -411,62 +414,82 @@ async function renderPage(n: number): Promise<void> {
   const [wSp, hSp] = pageSizeSp(n);
   const w = Math.max(1, Math.round(wSp * k * dpr));
   const h = Math.max(1, Math.round(hSp * k * dpr));
-  const hidden = model.hiddenLines(n);
-  const lines = pu.dl.lines.filter((_, i) => !hidden.has(i));
+  let hidden = model.hiddenLines(n);
+  let lines = pu.dl.lines.filter((_, i) => !hidden.has(i));
   const reason = pu.exact ? inexactReason(pu.dl, fonts, images, lines) : 'contains material the live renderer cannot draw (e.g. TikZ)';
-  const usePdf = reason !== undefined && pdfDoc !== undefined && n <= pdfPages;
+  const neededPdf = pagePdfSerial.get(n) ?? 0;
+  const old = el.querySelector('canvas')!;
+  const hasPaintedFrame = pageDrawMode.has(n) && old.width > 0 && old.height > 0;
+  // A new layout can arrive before its PDF. Keep the visible frame until the
+  // matching PDF can be drawn rather than committing an intermediate page.
+  if (reason && neededPdf > pdfSerialLoaded && hasPaintedFrame && (Number.isFinite(neededPdf) || !pu.exact)) return;
+  const doc = reason && neededPdf <= pdfSerialLoaded && n <= pdfPages ? pdfDoc : undefined;
   // a PDF page renders asynchronously: draw it off-screen, then swap, so it does not flicker.
   // A display list draws in this task, so it reuses the page's canvas (a fresh one per
   // keystroke costs a full-page allocation)
-  const old = el.querySelector('canvas')!;
-  const canvas = !usePdf && old.width === w && old.height === h ? old : document.createElement('canvas');
+  const canvas = !doc && old.width === w && old.height === h ? old : document.createElement('canvas');
   if (canvas !== old) [canvas.width, canvas.height] = [w, h];
   const ctx = canvas.getContext('2d')!;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, w, h);
   const base: Mat = [k * dpr, 0, 0, k * dpr, 0, 0];
-  const doc = pdfDoc;
   const drawDisplayList = () => {
     const p = new Painter(ctx, base, fonts, images);
     p.draw(pu.dl, pu.dl.other ?? []);
     for (const line of lines) p.draw(pu.dl, line.items);
+    p.finish();
   };
   let pdfFailed = false;
-  const overlays = model.overlaysOn(n);
-  // cached TikZ pictures inside live units: their pixels as the page shows them, taken before
-  // anything is cleared and put back where the live rows place them. Only from the PDF of this
-  // page's current layout: an older PDF has other content at the picture's rectangle.
-  let pictureSnaps: { img: ImageData; dst: Rect }[] = [];
-  if (usePdf && doc) {
+  if (doc) {
     try {
       await renderPdfPage(doc, n, ctx, w, h);
     } catch (e) {
-      // a PDF problem shows the page's text (approximately) rather than a blank page
+      if (doc !== pdfDoc || renderToken.get(n) !== token) return;
       pdfFailed = true;
       post({ type: 'log', message: `pdf page ${n}: ${String(e)}` });
+      if (hasPaintedFrame) return;
     }
-    if (renderToken.get(n) !== token) return;
-    if (!pdfFailed && pdfSerialLoaded >= (pagePdfSerial.get(n) ?? 0)) {
-      pictureSnaps = overlays.flatMap(({ overlay, rows }) =>
-        cachedPictureMoves(pu.dl, rows, model.ownLines(n, overlay.parId)).flatMap(({ src, dst }) => {
-          const img = grabRect(ctx, base, src);
-          return img ? [{ img, dst }] : [];
-        }),
-      );
+    if (doc !== pdfDoc || renderToken.get(n) !== token) return;
+  }
+  const fromPdf = !!doc && !pdfFailed;
+  const pictureSnaps: { img: ImageData; dst: Rect }[] = [];
+  const omitted = new Set<number>();
+  const overlays = model.overlaysOn(n).filter(({ overlay, rows }) => {
+    let legacy = 0;
+    for (const { line } of rows) {
+      for (const it of line.items) if (legacyCachedPicture(overlay.dl, it)) legacy++;
     }
+    if (!legacy) return true;
+    const moves = fromPdf ? cachedPictureMoves(pu.dl, rows, model.ownLines(n, overlay.parId), overlay.dl) : [];
+    const snaps = moves.flatMap(({ src, dst }) => {
+      const img = grabRect(ctx, base, src);
+      return img ? [{ img, dst }] : [];
+    });
+    if (snaps.length !== legacy) {
+      // Old engines can send a bare placeholder whose cached revision is
+      // absent from this page. Keep the base rows visible in that case.
+      omitted.add(overlay.parId);
+      return false;
+    }
+    pictureSnaps.push(...snaps);
+    return true;
+  });
+  if (omitted.size) {
+    hidden = model.hiddenLines(n, omitted);
+    lines = pu.dl.lines.filter((_, i) => !hidden.has(i));
+  }
+  if (fromPdf) {
+    new Painter(ctx, base, fonts, images).clearLines(
+      pu.dl.lines.filter((_, i) => hidden.has(i)).map((line) => ({ line, dx: 0, dy: 0 })),
+      '#fff',
+    );
+  } else {
     if (pdfFailed) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, w, h);
-      drawDisplayList();
-    } else {
-      new Painter(ctx, base, fonts, images).clearLines(
-        pu.dl.lines.filter((_, i) => hidden.has(i)).map((line) => ({ line, dx: 0, dy: 0 })),
-        '#fff',
-      );
     }
-  } else {
     drawDisplayList();
   }
   // live units: clear the bands their rows occupy now (they may reach into following material
@@ -478,6 +501,7 @@ async function renderPage(n: number): Promise<void> {
   overlays.forEach(({ overlay, rows }, i) => {
     painters[i].draw(overlay.dl, overlay.dl.other ?? []);
     for (const r of rows) painters[i].draw(overlay.dl, r.line.items, r.dx, r.dy);
+    painters[i].finish();
   });
   if (renderToken.get(n) !== token) return;
   canvas.style.width = el.style.width;
@@ -494,7 +518,7 @@ async function renderPage(n: number): Promise<void> {
     k,
   );
   const badge = el.querySelector<HTMLElement>('.badge')!;
-  if (usePdf && !pdfFailed) {
+  if (fromPdf) {
     badge.hidden = false;
     badge.textContent = 'from PDF';
     badge.title = `This page is shown from the last full compile because it ${reason}. Edits on it appear after the next full compile (a second or two).`;
@@ -507,7 +531,6 @@ async function renderPage(n: number): Promise<void> {
   }
   // Hotspots belong to the canvas that is actually shown: the PDF fit leaves white space when
   // the rotated/cropped viewport has another aspect, while the display list is the full page.
-  const fromPdf = usePdf && !pdfFailed;
   if (pageDrawMode.get(n) !== fromPdf) {
     pageDrawMode.set(n, fromPdf);
     linkOverlay.invalidate(n);
@@ -840,7 +863,27 @@ function applyConfig(m: Extract<HostToWebview, { type: 'config' }>): void {
 }
 applyConfig({ type: 'config', follow: boot.follow, invert: boot.invert });
 
-images.onLoaded = () => markDirty(model.pages.keys());
+type ParagraphMessage = Extract<HostToWebview, { type: 'paragraph' }>;
+const pendingPictures = new Map<number, ParagraphMessage>();
+
+function installParagraph(m: ParagraphMessage): void {
+  pendingPictures.delete(m.parId);
+  if (needsPdfForDrawing(m.dl)) return;
+  const crops = Object.values(m.dl.images_info ?? {}).filter((info) => info.bbox);
+  const states = crops.map((info) => images.get(imageResourceKey(info))?.kind);
+  // Keep the last drawable result visible until the cached PDF region is ready.
+  if (states.includes('missing')) return;
+  if (states.some((kind) => kind !== 'bitmap')) {
+    pendingPictures.set(m.parId, m);
+    return;
+  }
+  markDirty(model.applyParagraph(m.parId, m.dl, m.fragments, m.revision));
+}
+
+images.onLoaded = () => {
+  for (const m of [...pendingPictures.values()]) installParagraph(m);
+  markDirty(model.pages.keys());
+};
 
 // ---------------------------------------------------------------------------------------------
 // Host messages
@@ -873,12 +916,17 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
         placements: m.placements,
         keepFromRevision: m.keepFromRevision,
       });
+      for (const [id, pending] of pendingPictures) {
+        if (m.keepFromRevision === null || pending.revision < m.keepFromRevision) {
+          pendingPictures.delete(id);
+        } else {
+          const placement = model.placements.get(id);
+          if (placement) pending.fragments = reanchor(placement, pending.dl.lines);
+        }
+      }
       navigationHistory.prune(model.pagesTotal);
       for (const p of m.pages) {
         pagePdfSerial.set(p.page, m.pdf ? pdfSerial + 1 : Infinity);
-        // The canvas is replaced by the render scheduled below; until then the old draw mode
-        // says nothing about the new page content.
-        pageDrawMode.delete(p.page);
       }
       if (m.pdf) {
         const serial = ++pdfSerial;
@@ -895,7 +943,10 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
             void old?.destroy();
             markDirty(model.pages.keys());
           },
-          (e) => post({ type: 'log', message: `pdf: cannot open the full-compile PDF: ${String(e)}` }),
+          (e) => {
+            if (serial !== pdfSerial) return;
+            post({ type: 'log', message: `pdf: cannot open the full-compile PDF: ${String(e)}` });
+          },
         );
       }
       layoutPages();
@@ -909,9 +960,11 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
       linkOverlay.setLinks(m.links, m.layoutVersion);
       break;
     case 'paragraph':
-      markDirty(model.applyParagraph(m.parId, m.dl, m.fragments, m.revision));
+      installParagraph(m);
       break;
     case 'dropOverlays':
+      if (m.parIds) for (const id of m.parIds) pendingPictures.delete(id);
+      else pendingPictures.clear();
       markDirty(model.dropOverlays(m.parIds));
       break;
     case 'reveal':
@@ -930,6 +983,7 @@ window.addEventListener('message', (ev: MessageEvent<HostToWebview>) => {
       setHasDocument(false);
       linkOverlay.reset();
       model.clear();
+      pendingPictures.clear();
       for (const el of pageEls()) observer.unobserve(el);
       pagesEl.innerHTML = '';
       visible.clear();

@@ -3,8 +3,8 @@
 import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { fontKey, FontResource, ImageResource } from './fontKey';
-import type { DisplayList, FontDesc } from './protocol';
+import { fontKey, FontResource, ImageResource, imageResourceKey } from './fontKey';
+import type { DisplayList, FontDesc, ImageInfo } from './protocol';
 import { loadGlyphList, type GlyphList } from './glyphlist';
 import { MapEntry, parseEncFile, parseMapFile, type1Outlines } from './type1';
 
@@ -69,15 +69,27 @@ export class ResourceLoader {
   /** Image files referenced by `dls` (images_info) that are not in `have`, keyed by file name.
    * A relative name is looked up in `dirs` (see `ImageDirs`). */
   async imagesFor(dls: readonly DisplayList[], have: ReadonlySet<string>, dirs: ImageDirs): Promise<Map<string, ImageResource>> {
-    const want = new Set<string>();
+    const want = new Map<string, ImageInfo>();
     for (const dl of dls) {
       for (const info of Object.values(dl.images_info ?? {})) {
-        // cached pictures live in the pass PDF, which draws their (degraded) page
-        if (info.file && !info.cached_picture && !have.has(info.file)) want.add(info.file);
+        const key = imageResourceKey(info);
+        // A crop identifies a standalone resource even if the cached-picture flag is set.
+        if (info.file && (info.bbox || !info.cached_picture) && !have.has(key)) want.set(key, info);
       }
     }
     const out = new Map<string, ImageResource>();
-    await Promise.all([...want].map(async (f) => out.set(f, await this.image(f, dirs))));
+    const files = new Map<string, Promise<ImageResource>>();
+    await Promise.all([...want].map(async ([key, info]) => {
+      let pending = files.get(info.file);
+      if (!pending) {
+        pending = this.image(info.file, dirs);
+        files.set(info.file, pending);
+      }
+      const resource = await pending;
+      out.set(key, resource.kind === 'pdf' && info.bbox
+        ? { ...resource, bbox: info.bbox, page: info.page }
+        : resource);
+    }));
     return out;
   }
 

@@ -1,7 +1,10 @@
 // Drawing rtex display lists (docs/DISPLAY_LIST.md, "Rendering rules") on a 2D canvas.
 import * as opentype from 'opentype.js';
-import { fontKey, FontResource, ImageResource } from '../src/fontKey';
+import { fontKey, FontResource, ImageResource, imageResourceKey } from '../src/fontKey';
 import type { DisplayList, FontDesc, ImageInfo, Item, Line } from '../src/protocol';
+import { SP_PER_BP } from '../src/protocol';
+import { pdfLiteral } from './pdfLiteral';
+import { cachedPicture } from './model';
 
 /** Affine map [a, b, c, d, e, f]: x' = a·x + c·y + e, y' = b·x + d·y + f. */
 export type Mat = [number, number, number, number, number, number];
@@ -20,6 +23,11 @@ export function mul(m: Mat, n: Mat): Mat {
 
 /** CSS color of the fill (else stroke) operator in a PDF color string ("1 0 0 rg 1 0 0 RG"). */
 export function pdfColor(data: string): string | undefined {
+  const { fill, stroke } = pdfColors(data);
+  return fill ?? stroke;
+}
+
+function pdfColors(data: string): { fill?: string; stroke?: string } {
   const t = data.trim().split(/\s+/);
   let fill: string | undefined;
   let stroke: string | undefined;
@@ -40,7 +48,7 @@ export function pdfColor(data: string): string | undefined {
     if (op === op.toLowerCase()) fill ??= css;
     else stroke ??= css;
   }
-  return fill ?? stroke;
+  return { fill, stroke };
 }
 
 function rgb(r: number, g: number, b: number): string | undefined {
@@ -136,7 +144,7 @@ export class ImageStore {
   private images = new Map<string, LoadedImage>();
   onLoaded: () => void = () => undefined;
 
-  constructor(private readonly renderPdfImage: (data: Uint8Array, page: number) => Promise<CanvasImageSource>) {}
+  constructor(private readonly renderPdfImage: (data: Uint8Array, page: number, bbox?: ImageInfo['bbox']) => Promise<CanvasImageSource>) {}
 
   has(file: string): boolean {
     return this.images.has(file);
@@ -160,7 +168,7 @@ export class ImageStore {
       this.images.set(file, { kind: 'missing', reason: String(e) });
       this.onLoaded();
     };
-    if (res.kind === 'pdf') this.renderPdfImage(res.data, page).then(done, fail);
+    if (res.kind === 'pdf') this.renderPdfImage(res.data, res.page ?? page, res.bbox).then(done, fail);
     else createImageBitmap(new Blob([res.data as BlobPart], { type: res.mime })).then(done, fail);
   }
 }
@@ -196,7 +204,7 @@ export function inexactReason(dl: DisplayList, fonts: FontStore, images: ImageSt
         if (!fonts.glyph(f, it[3] as number | null, it[2] as number)) return `a glyph is missing from ${desc.psname ?? desc.name ?? 'a font'}`;
       } else if (it[0] === 'i') {
         const info = imageInfo(dl, it[1] as number);
-        const im = info && images.get(info.file);
+        const im = info && images.get(imageResourceKey(info));
         if (!info) return 'an image has no source file';
         if (!im || im.kind === 'pending') return 'images are loading';
         if (im.kind === 'missing') return im.reason;
@@ -218,9 +226,10 @@ export function inexactReason(dl: DisplayList, fonts: FontStore, images: ImageSt
 /** Draws display-list items onto a canvas whose base transform maps sp to device pixels. */
 export class Painter {
   private stacks = new Map<number, string[]>();
-  private color = 'rgb(0,0,0)';
   private mstack: Mat[] = [];
   private cur: Mat = IDENTITY;
+  private drawing = false;
+  private clipRule?: CanvasFillRule;
 
   constructor(
     private readonly ctx: CanvasRenderingContext2D,
@@ -232,6 +241,13 @@ export class Painter {
   /** Draw `items` of `dl` translated by (dx, dy) sp. */
   draw(dl: DisplayList, items: readonly Item[], dx = 0, dy = 0): void {
     const ctx = this.ctx;
+    if (!this.drawing) {
+      this.drawing = true;
+      ctx.save();
+      ctx.beginPath();
+      ctx.fillStyle = ctx.strokeStyle = 'black';
+      ctx.lineWidth = 1;
+    }
     for (const it of items) {
       switch (it[0]) {
         case 'g': {
@@ -241,7 +257,6 @@ export class Painter {
           const size = desc.size ?? 655360;
           const f = this.fonts.get(desc);
           const path = f ? this.fonts.glyph(f, index, char) : null;
-          ctx.fillStyle = this.color;
           if (!f || f.kind === 'missing' || !path) {
             // approximate: the character in a generic font
             if (char > 32) {
@@ -269,7 +284,6 @@ export class Painter {
           const [, x, yTop, w, h] = it as [string, number, number, number, number];
           const m = mul(this.base, this.cur);
           ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
-          ctx.fillStyle = this.color;
           // keep hairlines visible: at least 0.75 device px
           const minW = 0.75 / Math.hypot(m[0], m[1]);
           const minH = 0.75 / Math.hypot(m[2], m[3]);
@@ -284,20 +298,38 @@ export class Painter {
         case 'i': {
           const [, index, x, yTop, w, h] = it as [string, number, number, number, number, number];
           const info = imageInfo(dl, index);
-          const im = info && this.images.get(info.file);
+          const im = info && this.images.get(imageResourceKey(info));
           const m = mul(this.base, this.cur);
           ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
           if (im?.kind === 'bitmap') ctx.drawImage(im.image, x + dx, yTop + dy, w, h);
           else {
+            ctx.save();
             ctx.fillStyle = 'rgba(128,128,128,0.15)';
             ctx.fillRect(x + dx, yTop + dy, w, h);
+            ctx.restore();
           }
+          break;
+        }
+        case 'u': {
+          const picture = cachedPicture(it);
+          const info = picture && dl.images_info?.[String(picture.index)];
+          if (picture && info?.bbox) {
+            const im = this.images.get(imageResourceKey(info));
+            if (im?.kind === 'bitmap') {
+              ctx.setTransform(...mul(this.base, this.cur));
+              ctx.drawImage(im.image, picture.x + dx, picture.y + dy, picture.w, picture.h);
+            }
+          }
+          break;
+        }
+        case 'l': {
+          this.literal(it, dx, dy);
           break;
         }
         case 'M': {
           const [, op, x, y, data] = it as [string, string, number, number, string];
-          if (op === 'save') this.mstack.push(this.cur);
-          else if (op === 'restore') this.cur = this.mstack.pop() ?? IDENTITY;
+          if (op === 'save') this.save();
+          else if (op === 'restore') this.restore();
           else {
             const v = (data ?? '').trim().split(/\s+/).map(Number);
             if (v.length === 4 && v.every(Number.isFinite)) {
@@ -311,6 +343,86 @@ export class Painter {
           break;
         }
         default:
+          break;
+      }
+    }
+  }
+
+  /** Release this display list's graphics state before painting another unit. */
+  finish(): void {
+    if (!this.drawing) return;
+    while (this.mstack.length) this.restore();
+    this.ctx.restore();
+    this.ctx.beginPath();
+    this.clipRule = undefined;
+    this.drawing = false;
+  }
+
+  private save(): void {
+    this.mstack.push(this.cur);
+    this.ctx.save();
+  }
+
+  private restore(): void {
+    const matrix = this.mstack.pop();
+    if (matrix) {
+      this.cur = matrix;
+      this.ctx.restore();
+    }
+  }
+
+  private literal(item: Item, dx: number, dy: number): void {
+    const literal = pdfLiteral(item);
+    if (!literal) return;
+    const ctx = this.ctx;
+    const s = SP_PER_BP;
+    const x = literal.x + dx;
+    const y = literal.y + dy;
+    // Origin literals use PDF points, y up, at the position of the whatsit.
+    const origin: Mat = [s, 0, 0, -s, x, y];
+    const inverse: Mat = [1 / s, 0, 0, -1 / s, -x / s, y / s];
+    let matrix: Mat | undefined;
+    for (const { op, args: a, dash } of literal.commands) {
+      if (!matrix) {
+        matrix = mul(mul(this.base, this.cur), origin);
+        ctx.setTransform(...matrix);
+      }
+      switch (op) {
+        case 'q': this.save(); break;
+        case 'Q': this.restore(); matrix = undefined; break;
+        case 'cm':
+          this.cur = mul(this.cur, mul(mul(origin, a as Mat), inverse));
+          matrix = undefined;
+          break;
+        case 'w': ctx.lineWidth = a[0] || 1 / Math.hypot(matrix[0], matrix[1]); break;
+        case 'J': ctx.lineCap = (['butt', 'round', 'square'] as const)[a[0]]; break;
+        case 'j': ctx.lineJoin = (['miter', 'round', 'bevel'] as const)[a[0]]; break;
+        case 'M': ctx.miterLimit = a[0]; break;
+        case 'd': ctx.setLineDash(dash!); ctx.lineDashOffset = a[0]; break;
+        case 'g': case 'G': case 'rg': case 'RG': case 'k': case 'K': {
+          const color = pdfColor([...a, op].join(' '));
+          if (color) {
+            if (op === op.toLowerCase()) ctx.fillStyle = color;
+            else ctx.strokeStyle = color;
+          }
+          break;
+        }
+        case 'm': ctx.moveTo(a[0], a[1]); break;
+        case 'l': ctx.lineTo(a[0], a[1]); break;
+        case 'c': ctx.bezierCurveTo(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+        case 'y': ctx.bezierCurveTo(a[0], a[1], a[2], a[3], a[2], a[3]); break;
+        case 're': ctx.rect(a[0], a[1], a[2], a[3]); break;
+        case 'h': ctx.closePath(); break;
+        case 'W': case 'W*': this.clipRule = op === 'W*' ? 'evenodd' : 'nonzero'; break;
+        case 's': case 'b': case 'b*': ctx.closePath(); // fall through
+        case 'S': case 'B': case 'B*': case 'f': case 'F': case 'f*': case 'n':
+          if ('fFbB'.includes(op[0])) ctx.fill(op.endsWith('*') ? 'evenodd' : 'nonzero');
+          if ('sSbB'.includes(op[0])) ctx.stroke();
+          if (this.clipRule) {
+            ctx.clip(this.clipRule);
+            this.clipRule = undefined;
+          }
+          ctx.beginPath();
           break;
       }
     }
@@ -351,6 +463,8 @@ export class Painter {
     else if (op === 2) st.pop();
     else return;
     const top = st[st.length - 1];
-    this.color = (top && pdfColor(top)) ?? 'rgb(0,0,0)';
+    const colors = pdfColors(top ?? '');
+    this.ctx.fillStyle = colors.fill ?? colors.stroke ?? 'black';
+    this.ctx.strokeStyle = colors.stroke ?? colors.fill ?? 'black';
   }
 }

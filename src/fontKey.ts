@@ -1,7 +1,7 @@
 // Shared by the extension host and the webview: the key of the font *resource* (outline data)
 // a display-list font descriptor needs. Font ids are per process; sizes and transforms come from
 // the descriptor, so one resource serves every size of a font file.
-import type { FontDesc } from './protocol';
+import type { FontDesc, ImageInfo } from './protocol';
 
 export function fontKey(desc: FontDesc): string {
   if (desc.filename) return `file:${desc.filename}#${desc.subfont ?? 0}`;
@@ -21,4 +21,11 @@ export type FontResource =
     }
   | { kind: 'missing'; reason: string };
 
-export type ImageResource = { kind: 'bitmap' | 'pdf'; mime: string; data: Uint8Array } | { kind: 'missing'; reason: string };
+export type ImageResource =
+  | { kind: 'bitmap' | 'pdf'; mime: string; data: Uint8Array; page?: number; bbox?: ImageInfo['bbox'] }
+  | { kind: 'missing'; reason: string };
+
+/** A pass PDF can supply several different cropped pictures. */
+export function imageResourceKey(info: ImageInfo): string {
+  return info.bbox ? JSON.stringify([info.file, info.page, info.bbox]) : info.file;
+}

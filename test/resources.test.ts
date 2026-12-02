@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import type { DisplayList } from '../src/protocol';
 import { ResourceLoader } from '../src/resources';
+import { imageResourceKey } from '../src/fontKey';
 
 function withImage(file: string): DisplayList {
   return { kind: 'paragraph', fonts: {}, lines: [], other: [], flags: [], width: 0, height: 0, depth: 0, images_info: { '1': { file } } };
@@ -50,4 +51,19 @@ test('a relative image is looked up in the project, then in the newest output di
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('a cached picture with its own PDF crop is a loadable resource', async (t) => {
+  const project = await mkdtemp(path.join(tmpdir(), 'rtex-crop-'));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await writeFile(path.join(project, 'picture.pdf'), '%PDF cached');
+  const dl = withImage('picture.pdf');
+  const region = { file: 'picture.pdf', cached_picture: true, page: 2, bbox: [10, 20, 50, 60] as [number, number, number, number] };
+  dl.images_info = { '1': { file: 'picture.pdf', cached_picture: true }, '2': region };
+  const result = await new ResourceLoader(process.env).imagesFor([dl], new Set(), { project, outputs: [] });
+  assert.equal(result.size, 1);
+  const crop = result.get(imageResourceKey(region));
+  assert.equal(crop?.kind, 'pdf');
+  assert.equal(crop.page, 2);
+  assert.deepEqual(crop.bbox, region.bbox);
 });

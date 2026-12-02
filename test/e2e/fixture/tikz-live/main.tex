@@ -1,0 +1,34 @@
+\documentclass{article}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning}
+\begin{document}
+before the picture
+
+% A picture with most of what PGF emits: paths, dashes, arrow tips, a fill, a
+% transform scope with a clip, plot, foreach, and node labels with math in them.
+\begin{tikzpicture}[scale=0.5, samples=120, domain=0:6.2832]
+  \draw[->, thick] (-0.3,0) -- (7.0,0) node[right] {$x$};
+  \draw[->, thick] (0,-1.4) -- (0,1.5) node[above] {$z$};
+
+  \draw[very thick, blue]        plot (\x, {sin(\x r)});
+  \draw[very thick, red, dashed] plot (\x, {cos(\x r)});
+
+  \node[blue, above]      at (1.57,1)  {$\sin x$};
+  \node[red, above right] at (6.28,1)  {$\cos x$};
+
+  \fill[red!60] (3.5,-1.2) circle (.25);
+  \foreach \x/\lab in {0/0, 1.5708/{\pi/2}, 3.1416/{\pi},
+                       4.7124/{3\pi/2}, 6.2832/{2\pi}}
+    \draw (\x,0.06) -- (\x,-0.06) node[below, font=\scriptsize] {$\lab$};
+
+  \draw[blue,thick,dashed,-{Stealth}] (0,1.2) -- (2,1.2) node[above] {label};
+  \begin{scope}[shift={(.5,.3)}]
+    \clip (0,0) rectangle (1,1);
+    \fill[green] (0,0) rectangle (2,2);
+  \end{scope}
+
+  \draw[->, thick] (-0.4,0.2) -- (7.0,0.2);
+\end{tikzpicture}
+
+after the picture
+\end{document}

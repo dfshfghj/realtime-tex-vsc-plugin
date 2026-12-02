@@ -109,12 +109,14 @@ export class PreviewModel {
   }
 
   /** Indices of the page's lines replaced by overlays (rows of units that have one). */
-  hiddenLines(page: number): Set<number> {
-    let set = this.hiddenCache.get(page);
+  hiddenLines(page: number, omit?: ReadonlySet<number>): Set<number> {
+    let set = omit?.size ? undefined : this.hiddenCache.get(page);
     if (set) return set;
     set = new Set<number>();
-    for (const id of this.overlays.keys()) for (const i of this.ownLines(page, id)) set.add(i);
-    this.hiddenCache.set(page, set);
+    for (const id of this.overlays.keys()) {
+      if (!omit?.has(id)) for (const i of this.ownLines(page, id)) set.add(i);
+    }
+    if (!omit?.size) this.hiddenCache.set(page, set);
     return set;
   }
 
@@ -226,6 +228,12 @@ export function cachedPicture(it: Item): (Rect & { index: number }) | undefined 
   return w > 0 && h > 0 ? { index, x, y, w, h } : undefined;
 }
 
+/** The legacy items need the matching pixels of the installed layout PDF. */
+export function legacyCachedPicture(dl: DisplayList, it: Item): ReturnType<typeof cachedPicture> {
+  const picture = cachedPicture(it);
+  return picture && !dl.images_info?.[String(picture.index)]?.bbox ? picture : undefined;
+}
+
 /**
  * Where the cached pictures of a live unit were on the page (`src`, from the page's display
  * list) and where they are now (`dst`, the unit's item moved by its row's translation). A
@@ -235,7 +243,7 @@ export function cachedPicture(it: Item): (Rect & { index: number }) | undefined 
  * index, else by size: a picture of another unit is never taken. A picture with no
  * counterpart among them (e.g. it moved here from another page) is skipped.
  */
-export function cachedPictureMoves(page: DisplayList, rows: readonly OverlayRow[], own: ReadonlySet<number>): { src: Rect; dst: Rect }[] {
+export function cachedPictureMoves(page: DisplayList, rows: readonly OverlayRow[], own: ReadonlySet<number>, live?: DisplayList): { src: Rect; dst: Rect }[] {
   const onPage: (Rect & { index: number })[] = [];
   page.lines.forEach((line, idx) => {
     if (!own.has(idx)) return;
@@ -248,7 +256,7 @@ export function cachedPictureMoves(page: DisplayList, rows: readonly OverlayRow[
   const out: { src: Rect; dst: Rect }[] = [];
   for (const { line, dx, dy } of rows) {
     for (const it of line.items) {
-      const c = cachedPicture(it);
+      const c = live ? legacyCachedPicture(live, it) : cachedPicture(it);
       if (!c) continue;
       const same = (k: number) => !used.has(k) && Math.abs(onPage[k].w - c.w) <= MATCH_TOLERANCE && Math.abs(onPage[k].h - c.h) <= MATCH_TOLERANCE;
       let k = onPage.findIndex((p, i) => p.index === c.index && same(i));

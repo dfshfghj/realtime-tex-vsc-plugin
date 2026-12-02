@@ -4,7 +4,7 @@ import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { cfg } from '../config';
-import { fontKey } from '../fontKey';
+import { fontKey, imageResourceKey } from '../fontKey';
 import type { HostToWebview, WebviewToHost } from '../messages';
 import { PdfLinkExtractor, safeLinkUrl } from '../pdfLinks';
 import type { DisplayList } from '../protocol';
@@ -304,7 +304,7 @@ export class PreviewPanel implements vscode.Disposable {
     return dls.some(
       (dl) =>
         Object.values(dl.fonts ?? {}).some((d) => this.missing.has(fontKey(d))) ||
-        Object.values(dl.images_info ?? {}).some((i) => this.missing.has(`image:${i.file}`)),
+        Object.values(dl.images_info ?? {}).some((i) => this.missing.has(`image:${imageResourceKey(i)}`)),
     );
   }
 

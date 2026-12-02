@@ -101,6 +101,15 @@ test('a removed span hides its rows and draws nothing', () => {
   assert.equal(m.overlaysOn(1).length, 0);
 });
 
+test('an overlay omitted at paint time leaves its base rows visible', () => {
+  const m = setup();
+  const lineResult = dl([line(0, 10)]);
+  m.applyParagraph(5, lineResult, [], 4);
+  assert.deepEqual([...m.hiddenLines(1)].sort(), [1, 2]);
+  assert.deepEqual([...m.hiddenLines(1, new Set([5]))], []);
+  assert.deepEqual([...m.hiddenLines(1)].sort(), [1, 2]);
+});
+
 test('cached pictures in a live unit move with their row, taken only from the unit\'s own lines', () => {
   assert.deepEqual(cachedPicture(['u', 'cached_picture', '3 100 200 300 400']), { index: 3, x: 100, y: 200, w: 300, h: 400 });
   assert.equal(cachedPicture(['u', 'pdf_literal', 'x']), undefined);
